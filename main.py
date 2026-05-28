@@ -82,7 +82,8 @@ class SF511API:
 
                 return response.json()
             except requests.RequestException as e:
-                print(f"fetch_data() {url} HTTP Error: {e}, retrying in {backoff} seconds...")
+                api_key = query_params.get('api_key', 'UNKNOWN_KEY')
+                print(f"fetch_data() {url} HTTP Error: {e}, with API Key: {api_key}, retrying in {backoff} seconds...")
                 sleep(backoff)
                 backoff *= 2
                 continue
