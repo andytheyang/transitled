@@ -80,10 +80,23 @@ class SF511API:
                 # needed to deal with UTF-8 BOM
                 response.encoding = 'utf-8-sig'
 
-                return response.json()
+                data = response.json()
+                
+                # Some APIs return 200 OK but include an error message in the payload
+                if isinstance(data, dict) and (data.get('Status') == 'Error' or 'error' in data.get('Message', '').lower()):
+                    api_key = query_params.get('api_key', 'UNKNOWN_KEY')
+                    print(f"fetch_data() {url} API returned error in JSON: {data}, with API Key: {api_key}")
+                
+                return data
             except requests.RequestException as e:
                 api_key = query_params.get('api_key', 'UNKNOWN_KEY')
                 print(f"fetch_data() {url} HTTP Error: {e}, with API Key: {api_key}, retrying in {backoff} seconds...")
+                sleep(backoff)
+                backoff *= 2
+                continue
+            except json.JSONDecodeError as e:
+                api_key = query_params.get('api_key', 'UNKNOWN_KEY')
+                print(f"fetch_data() {url} JSON Decode Error: {e}, with API Key: {api_key}, Response: {response.text}")
                 sleep(backoff)
                 backoff *= 2
                 continue
@@ -132,11 +145,17 @@ class TransitDisplayDriver:
         self.font.LoadFont("fonts/clR6x12.bdf")
         self.font_width = 6      # this differs from font.baseline for some reason
 
+        self.alert_font = graphics.Font()
+        self.alert_font.LoadFont("fonts/4x6.bdf")
+        self.alert_font_width = 4
+
         brightness_factor = 1.5
         self.top_line_color = graphics.Color(0, 91 * brightness_factor, 149 * brightness_factor)
         self.bottom_line_color = graphics.Color(169 * brightness_factor, 102 * brightness_factor, 20 * brightness_factor)
         self.line_text_color = graphics.Color(255, 255, 255) # white
         self.predictions_color = graphics.Color(255, 80, 0) # mostly reddish orange
+        self.alert_text_color = graphics.Color(255, 180, 0) # warm amber for bottom alert ticker
+        self.alert_sep_color = graphics.Color(140, 140, 140) # dim white for separators
         self.train_default_color = graphics.Color(255, 80, 0)
         self.train_updated_color = graphics.Color(0, 255, 0) # green
 
@@ -144,12 +163,16 @@ class TransitDisplayDriver:
         self.train_slowdown_factor = 10
 
         self.line_letter_x = 4
+        # Default vertical positions (no alerts)
         self.top_y = 12
         self.bottom_y = 26
+        # Compact vertical positions when bottom alert ticker is active (1px gaps everywhere with 4x6 font)
+        self.compact_top_y = 11
+        self.compact_bottom_y = 23
+        self.alert_y = 30
 
-        # start with text off screen
-        self.top_text_scroll_offset = self.rgb_options.cols
-        self.bottom_text_scroll_offset = self.rgb_options.cols
+        # start with alert ticker off screen to the right
+        self.alert_scroll_offset = self.rgb_options.cols
 
         self.circle_offset_x = 2
         self.circle_offset_y = -4
@@ -187,57 +210,68 @@ class TransitDisplayDriver:
             self.canvas.Clear()
 
             bottom_str, top_str = self.get_prediction_strs()
-            bottom_alert_str, top_alert_str = self.get_alert_strs()
+            alert_segments = self.get_alert_ticker_segments()
+            has_alerts = len(alert_segments) > 0
 
-            # bottom_alert_str = "Welcome to Andy + Lin-Lin's Housewarming!!"
+            top_y = self.compact_top_y if has_alerts else self.top_y
+            bottom_y = self.compact_bottom_y if has_alerts else self.bottom_y
 
-            self.top_text_scroll_offset = self.draw_line_data(self.top_y, self.stops[0].line, self.top_line_color, top_str, top_alert_str, self.top_text_scroll_offset)
-            self.bottom_text_scroll_offset = self.draw_line_data(self.bottom_y, self.stops[1].line, self.bottom_line_color, bottom_str, bottom_alert_str, self.bottom_text_scroll_offset)
+            self.draw_line_data(top_y, self.stops[0].line, self.top_line_color, top_str)
+            self.draw_line_data(bottom_y, self.stops[1].line, self.bottom_line_color, bottom_str)
+
+            if has_alerts:
+                self.draw_alert_ticker(alert_segments)
+            else:
+                self.alert_scroll_offset = self.rgb_options.cols
 
             self.draw_train_animation()
 
             self.canvas = self.matrix.SwapOnVSync(self.canvas)
             sleep(self.draw_interval)
 
-    def get_alert_strs(self):
-        # get alert text
+    def get_alert_ticker_segments(self):
+        """
+        Build a list of (color, text) segments for the bottom alert ticker.
+        Deduplicates identical alert texts that affect both lines.
+        """
+        line_colors = {
+            self.stops[0].line: self.top_line_color,
+            self.stops[1].line: self.bottom_line_color,
+        }
+        # Preserve order of alerts while grouping lines that share the same alert text
+        alert_to_lines: Dict[str, List[str]] = {}
         with self.alert_data_lock:
-            top_alert_str = " / ".join(self.alerts[self.stops[0].line])
-            bottom_alert_str = " / ".join(self.alerts[self.stops[1].line])
-            # bottom_alert_str = "J-Church Outbound: No Service"
-        return bottom_alert_str, top_alert_str
+            for stop in self.stops:
+                for text in self.alerts.get(stop.line, []):
+                    if text not in alert_to_lines:
+                        alert_to_lines[text] = []
+                    if stop.line not in alert_to_lines[text]:
+                        alert_to_lines[text].append(stop.line)
+
+        segments = []
+        for idx, (text, lines) in enumerate(alert_to_lines.items()):
+            if idx > 0:
+                segments.append((self.alert_sep_color, "  |  "))
+            for line_idx, line in enumerate(lines):
+                if line_idx > 0:
+                    segments.append((self.alert_sep_color, "/"))
+                segments.append((line_colors[line], line))
+            segments.append((self.alert_sep_color, ": "))
+            segments.append((self.alert_text_color, text))
+
+        return segments
 
     def get_prediction_strs(self):
         # get prediction text (i.e. "2, 5, 10")
-        with self.prediction_time_locks[self.stops[0].line] and self.prediction_time_locks[self.stops[1].line]:
+        with self.prediction_time_locks[self.stops[0].line], self.prediction_time_locks[self.stops[1].line]:
             top_str = self.expected_times_to_display_str(self.prediction_times[self.stops[0].line])
             bottom_str = self.expected_times_to_display_str(self.prediction_times[self.stops[1].line])
         return bottom_str, top_str
 
-    def draw_line_data(self, y_pos: int, line_letter: str, line_color: graphics.Color, predictions_str: str, alert_str: str, scroll_offset: int) -> int:
-        '''
-
-        :param y_pos:
-        :param line_letter:
-        :param line_color:
-        :param predictions_str:
-        :param alert_str:
-        :param scroll_offset: Updated scroll offset to be persisted on draw loop
-        :return:
-        '''
-
-        # predictions (need to be drawn first because there is an erasure square drawn)
-        if not alert_str == "":
-            scroll_offset = self.draw_text_scroll(self.canvas, alert_str, self.font, self.font_width,
-                                                  self.predictions_color,
-                                                  self.data_text_x,
-                                                  y_pos,
-                                                  scroll_offset,
-                                                  x_erase_offset=self.data_text_x_erase_offset)
-        else:
-            scroll_offset = self.rgb_options.cols  # reset offset to the right side
-            graphics.DrawText(self.canvas, self.font, self.data_text_x, y_pos,
-                              self.predictions_color, predictions_str)
+    def draw_line_data(self, y_pos: int, line_letter: str, line_color: graphics.Color, predictions_str: str):
+        # predictions
+        graphics.DrawText(self.canvas, self.font, self.data_text_x, y_pos,
+                          self.predictions_color, predictions_str)
         # circle
         graphics.DrawCircle(self.canvas, self.line_letter_x + self.circle_offset_x, y_pos + self.circle_offset_y,
                             self.circle_radius, line_color)
@@ -245,7 +279,16 @@ class TransitDisplayDriver:
         graphics.DrawText(self.canvas, self.font, self.line_letter_x, y_pos, self.line_text_color,
                           line_letter)
 
-        return scroll_offset
+    def draw_alert_ticker(self, segments):
+        cursor_x = self.alert_scroll_offset
+        for color, text in segments:
+            cursor_x += graphics.DrawText(self.canvas, self.alert_font, cursor_x, self.alert_y, color, text)
+
+        total_width = cursor_x - self.alert_scroll_offset
+        if self.alert_scroll_offset <= -total_width:
+            self.alert_scroll_offset = self.rgb_options.cols
+        else:
+            self.alert_scroll_offset -= 1
 
     def draw_train_animation(self):
         # draw staleness
