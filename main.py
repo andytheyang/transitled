@@ -4,7 +4,7 @@ import sys
 from math import floor
 from datetime import datetime
 from time import time, sleep
-from typing import List, Callable, Dict
+from typing import List, Callable, Dict, Optional
 import requests
 import json
 from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
@@ -29,11 +29,12 @@ class SF511API:
             self.api_key_counter = (self.api_key_counter + 1) % len(self.api_key)
             return api_key
 
-    def fetch_predictions(self, stop_code: str) -> dict:
+    def fetch_predictions(self, stop_code: str, on_failure: Optional[Callable[[], None]] = None) -> dict:
         """
         Can only provide data for one stop at a time due to API limitations
         https://511.org/media/407/show
         :param stop_code:
+        :param on_failure: optional callback invoked on each failed attempt
         :return:
         """
 
@@ -48,13 +49,13 @@ class SF511API:
         timeout = 5
         query_backoff = 10
 
-        return self.fetch_internal(url, query_params, headers, timeout, query_backoff)
+        return self.fetch_internal(url, query_params, headers, timeout, query_backoff, on_failure=on_failure)
 
 
-    def fetch_alerts(self):
+    def fetch_alerts(self, on_failure: Optional[Callable[[], None]] = None):
         """
         Fetch alert list
-        :param stop_code:
+        :param on_failure: optional callback invoked on each failed attempt
         :return:
         """
 
@@ -68,10 +69,11 @@ class SF511API:
         timeout = 10
         query_backoff = 20
 
-        return self.fetch_internal(url, query_params, headers, timeout, query_backoff)
+        return self.fetch_internal(url, query_params, headers, timeout, query_backoff, on_failure=on_failure)
 
     @staticmethod
-    def fetch_internal(url: str, query_params: dict, headers: dict, timeout: int = 5, backoff: int = 10) -> dict:
+    def fetch_internal(url: str, query_params: dict, headers: dict, timeout: int = 5, backoff: int = 10,
+                       max_backoff: int = 120, on_failure: Optional[Callable[[], None]] = None) -> dict:
         while True:
             try:
                 response = requests.get(url, params=query_params, headers=headers, timeout=timeout)
@@ -89,16 +91,20 @@ class SF511API:
                 
                 return data
             except requests.RequestException as e:
+                if on_failure is not None:
+                    on_failure()
                 api_key = query_params.get('api_key', 'UNKNOWN_KEY')
                 print(f"fetch_data() {url} HTTP Error: {e}, with API Key: {api_key}, retrying in {backoff} seconds...")
                 sleep(backoff)
-                backoff *= 2
+                backoff = min(backoff * 2, max_backoff)
                 continue
             except json.JSONDecodeError as e:
+                if on_failure is not None:
+                    on_failure()
                 api_key = query_params.get('api_key', 'UNKNOWN_KEY')
                 print(f"fetch_data() {url} JSON Decode Error: {e}, with API Key: {api_key}, Response: {response.text}")
                 sleep(backoff)
-                backoff *= 2
+                backoff = min(backoff * 2, max_backoff)
                 continue
 
 
@@ -120,6 +126,12 @@ class TransitDisplayDriver:
         self.alerts: Dict[str, List[str]] = {line: [] for line, _ in stops}
         self.alert_data_last_updated = 0
         self.alert_data_lock = threading.Lock()
+
+        # consecutive API failure tracking (guarded by alert_data_lock)
+        self.prediction_failures: Dict[str, int] = {line: 0 for line, _ in stops}
+        self.alert_failures = 0
+        self.api_failure_alert_threshold = 3
+        self.out_of_date_alert_text = "Data is out of date"
 
         # settings
         self.api = api
@@ -224,8 +236,6 @@ class TransitDisplayDriver:
             else:
                 self.alert_scroll_offset = self.rgb_options.cols
 
-            self.draw_train_animation()
-
             self.canvas = self.matrix.SwapOnVSync(self.canvas)
             sleep(self.draw_interval)
 
@@ -242,7 +252,11 @@ class TransitDisplayDriver:
         alert_to_lines: Dict[str, List[str]] = {}
         with self.alert_data_lock:
             for stop in self.stops:
-                for text in self.alerts.get(stop.line, []):
+                line_alerts = list(self.alerts.get(stop.line, []))
+                if (self.prediction_failures.get(stop.line, 0) >= self.api_failure_alert_threshold
+                        or self.alert_failures >= self.api_failure_alert_threshold):
+                    line_alerts.insert(0, self.out_of_date_alert_text)
+                for text in line_alerts:
                     if text not in alert_to_lines:
                         alert_to_lines[text] = []
                     if stop.line not in alert_to_lines[text]:
@@ -349,34 +363,47 @@ class TransitDisplayDriver:
             query_call()
             sleep(interval)
 
+    def record_alert_failure(self):
+        with self.alert_data_lock:
+            self.alert_failures += 1
+
+    def record_prediction_failure(self, line: str):
+        with self.alert_data_lock:
+            self.prediction_failures[line] = self.prediction_failures.get(line, 0) + 1
+
     def fetch_alerts(self):
         # print('Fetching alerts...')
-        alerts_raw = self.api.fetch_alerts()
-        now = time()
+        try:
+            alerts_raw = self.api.fetch_alerts(on_failure=self.record_alert_failure)
+            now = time()
 
-        # parse data
-        alerts = [entity['Alert'] for entity in alerts_raw['Entities']]
+            # parse data
+            alerts = [entity['Alert'] for entity in alerts_raw['Entities']]
 
-        stop_to_alert_data = {stop.line: [alert['HeaderText']['Translations'] for alert in alerts
-                                          if any(period['Start'] <= now <= period['End']
-                                                 for period in alert['ActivePeriods'])
-                                          and stop.stop_code in [ie['StopId']
-                                                                 for ie in alert['InformedEntities']
-                                                                 if 'StopId' in ie]]
-                              for stop in self.stops}
+            stop_to_alert_data = {stop.line: [alert['HeaderText']['Translations'] for alert in alerts
+                                              if any(period['Start'] <= now <= period['End']
+                                                     for period in alert['ActivePeriods'])
+                                              and stop.stop_code in [ie['StopId']
+                                                                     for ie in alert['InformedEntities']
+                                                                     if 'StopId' in ie]]
+                                  for stop in self.stops}
 
-        stop_to_alert_strs = {stop: [next((t['Text'] for t in alert
-                                           if t['Language'] == 'en'
-                                           and not any(ignored_text in t['Text']
-                                                       for ignored_text in self.ignored_alert_text)), None)
-                                     for alert in alert_data]
-                              for stop, alert_data in stop_to_alert_data.items()}
+            stop_to_alert_strs = {stop: [next((t['Text'] for t in alert
+                                               if t['Language'] == 'en'
+                                               and not any(ignored_text in t['Text']
+                                                           for ignored_text in self.ignored_alert_text)), None)
+                                         for alert in alert_data]
+                                  for stop, alert_data in stop_to_alert_data.items()}
 
-        stop_to_alert_strs = {stop: [a for a in alert_str if a is not None] for stop, alert_str in stop_to_alert_strs.items()}
+            stop_to_alert_strs = {stop: [a for a in alert_str if a is not None] for stop, alert_str in stop_to_alert_strs.items()}
 
-        with self.alert_data_lock:
-            self.alert_data_last_updated = time()
-            self.alerts = stop_to_alert_strs
+            with self.alert_data_lock:
+                self.alert_data_last_updated = time()
+                self.alerts = stop_to_alert_strs
+                self.alert_failures = 0
+        except Exception as e:
+            self.record_alert_failure()
+            print(f"fetch_alerts() error parsing alerts: {e}")
 
         # print('Alerts fetched!')
         # print(json.dumps(stop_to_alert_strs, indent=2))
@@ -398,14 +425,20 @@ class TransitDisplayDriver:
         # print('All stops fetched!')
 
     def fetch_and_parse_predictions(self, line: str, stop_code: str):
-        raw_data = self.api.fetch_predictions(stop_code)
-        expected_visit_time_strs = [visit['MonitoredVehicleJourney']['MonitoredCall']['ExpectedArrivalTime']
-                                    for visit in
-                                    raw_data['ServiceDelivery']['StopMonitoringDelivery']['MonitoredStopVisit']]
-        expected_times = [datetime.fromisoformat(time_str).timestamp() for time_str in expected_visit_time_strs if time_str is not None]
+        try:
+            raw_data = self.api.fetch_predictions(stop_code, on_failure=lambda: self.record_prediction_failure(line))
+            expected_visit_time_strs = [visit['MonitoredVehicleJourney']['MonitoredCall']['ExpectedArrivalTime']
+                                        for visit in
+                                        raw_data['ServiceDelivery']['StopMonitoringDelivery']['MonitoredStopVisit']]
+            expected_times = [datetime.fromisoformat(time_str).timestamp() for time_str in expected_visit_time_strs if time_str is not None]
 
-        with self.prediction_time_locks[line]:
-            self.prediction_times[line] = expected_times
+            with self.prediction_time_locks[line]:
+                self.prediction_times[line] = expected_times
+            with self.alert_data_lock:
+                self.prediction_failures[line] = 0
+        except Exception as e:
+            self.record_prediction_failure(line)
+            print(f"fetch_and_parse_predictions({line}, {stop_code}) error parsing predictions: {e}")
 
 
 def main():
