@@ -156,6 +156,7 @@ class TransitDisplayDriver:
         self.font = graphics.Font()
         self.font.LoadFont("fonts/clR6x12.bdf")
         self.font_width = 6      # this differs from font.baseline for some reason
+        self.digit_bitmaps = self.load_digit_bitmaps("fonts/clR6x12.bdf")
 
         self.alert_font = graphics.Font()
         self.alert_font.LoadFont("fonts/4x6.bdf")
@@ -178,10 +179,10 @@ class TransitDisplayDriver:
         # Default vertical positions (no alerts)
         self.top_y = 12
         self.bottom_y = 26
-        # Compact vertical positions when bottom alert ticker is active (1px gaps everywhere with 4x6 font)
-        self.compact_top_y = 11
-        self.compact_bottom_y = 23
-        self.alert_y = 30
+        # Compact vertical positions when bottom alert ticker is active
+        self.compact_top_y = 10
+        self.compact_bottom_y = 22
+        self.alert_y = 31
 
         # start with alert ticker off screen to the right
         self.alert_scroll_offset = self.rgb_options.cols
@@ -192,6 +193,13 @@ class TransitDisplayDriver:
 
         self.data_text_x = 15
         self.data_text_x_erase_offset = -3
+        # Fixed 3-column departure board slots (12px each for 2 digits + 6px gap)
+        self.prediction_slot_xs = [15, 33, 51]
+        self.prediction_dot_xs = [29, 47]
+        self.roll_height = 9
+        self.roll_slowdown = 2  # frames per pixel (~0.36s per roll at 50 FPS)
+        self.slot_values: Dict[str, List[Optional[str]]] = {line: [None, None, None] for line, _ in stops}
+        self.slot_rolls: Dict[str, List[Optional[dict]]] = {line: [None, None, None] for line, _ in stops}
 
         # state
         self.train_color = self.train_default_color
@@ -221,15 +229,15 @@ class TransitDisplayDriver:
         while True:
             self.canvas.Clear()
 
-            bottom_str, top_str = self.get_prediction_strs()
+            bottom_preds, top_preds = self.get_prediction_mins()
             alert_segments = self.get_alert_ticker_segments()
             has_alerts = len(alert_segments) > 0
 
             top_y = self.compact_top_y if has_alerts else self.top_y
             bottom_y = self.compact_bottom_y if has_alerts else self.bottom_y
 
-            self.draw_line_data(top_y, self.stops[0].line, self.top_line_color, top_str)
-            self.draw_line_data(bottom_y, self.stops[1].line, self.bottom_line_color, bottom_str)
+            self.draw_line_data(top_y, self.stops[0].line, self.top_line_color, top_preds)
+            self.draw_line_data(bottom_y, self.stops[1].line, self.bottom_line_color, bottom_preds)
 
             if has_alerts:
                 self.draw_alert_ticker(alert_segments)
@@ -275,17 +283,128 @@ class TransitDisplayDriver:
 
         return segments
 
-    def get_prediction_strs(self):
-        # get prediction text (i.e. "2, 5, 10")
+    def get_prediction_mins(self):
+        # get up to 3 upcoming arrival times in minutes per line
         with self.prediction_time_locks[self.stops[0].line], self.prediction_time_locks[self.stops[1].line]:
-            top_str = self.expected_times_to_display_str(self.prediction_times[self.stops[0].line])
-            bottom_str = self.expected_times_to_display_str(self.prediction_times[self.stops[1].line])
-        return bottom_str, top_str
+            top_preds = self.expected_times_to_mins(self.prediction_times[self.stops[0].line])
+            bottom_preds = self.expected_times_to_mins(self.prediction_times[self.stops[1].line])
+        return bottom_preds, top_preds
 
-    def draw_line_data(self, y_pos: int, line_letter: str, line_color: graphics.Color, predictions_str: str):
-        # predictions
-        graphics.DrawText(self.canvas, self.font, self.data_text_x, y_pos,
-                          self.predictions_color, predictions_str)
+    @staticmethod
+    def load_digit_bitmaps(bdf_path: str) -> Dict[str, tuple]:
+        """
+        Parse bitmaps for '0'-'9' from a BDF font so rolling digits can be drawn
+        with exact vertical clipping (zero bleed across rows).
+        Returns {char: (baseline_offset, width, [row_bytes...])}.
+        """
+        bitmaps: Dict[str, tuple] = {}
+        with open(bdf_path, 'r') as f:
+            lines = f.read().splitlines()
+
+        i = 0
+        while i < len(lines):
+            if lines[i].startswith('ENCODING '):
+                code = int(lines[i].split()[1])
+                if 48 <= code <= 57:
+                    ch = chr(code)
+                    bbx_w, bbx_h, bbx_yoff = 6, 12, -3
+                    rows = []
+                    i += 1
+                    while i < len(lines) and lines[i] != 'ENDCHAR':
+                        if lines[i].startswith('BBX '):
+                            parts = lines[i].split()
+                            bbx_w, bbx_h, bbx_yoff = int(parts[1]), int(parts[2]), int(parts[4])
+                        elif lines[i] == 'BITMAP':
+                            i += 1
+                            while i < len(lines) and lines[i] != 'ENDCHAR':
+                                rows.append(int(lines[i], 16))
+                                i += 1
+                            continue
+                        i += 1
+                    bitmaps[ch] = (bbx_h + bbx_yoff, bbx_w, rows)
+            i += 1
+        return bitmaps
+
+    def draw_clipped_digits(self, text: str, x: int, y: int, clip_top: int, clip_bottom: int, color: graphics.Color):
+        r, g, b = color.red, color.green, color.blue
+        cursor_x = x
+        for ch in text:
+            glyph = self.digit_bitmaps.get(ch)
+            if glyph is not None:
+                baseline_offset, width, rows = glyph
+                for row_idx, row_byte in enumerate(rows):
+                    if row_byte == 0:
+                        continue
+                    py = y - baseline_offset + row_idx
+                    if clip_top <= py <= clip_bottom:
+                        for col_idx in range(width):
+                            if row_byte & (0x80 >> col_idx):
+                                self.canvas.SetPixel(cursor_x + col_idx, py, r, g, b)
+            cursor_x += self.font_width
+
+    def draw_line_data(self, y_pos: int, line_letter: str, line_color: graphics.Color, prediction_mins: List[int]):
+        # predictions (fixed 3-column departure board with vertical roll on value change)
+        new_slots: List[Optional[str]] = [str(m) for m in prediction_mins[:3]]
+        while len(new_slots) < 3:
+            new_slots.append(None)
+
+        prev_slots = self.slot_values[line_letter]
+        rolls = self.slot_rolls[line_letter]
+        for idx in range(3):
+            if new_slots[idx] != prev_slots[idx]:
+                if prev_slots[idx] is not None or new_slots[idx] is not None:
+                    rolls[idx] = {
+                        'old': prev_slots[idx],
+                        'new': new_slots[idx],
+                        'offset': 0,
+                        'counter': 0,
+                    }
+                prev_slots[idx] = new_slots[idx]
+
+        if not prediction_mins and all(r is None for r in rolls):
+            graphics.DrawText(self.canvas, self.font, self.data_text_x, y_pos,
+                              self.predictions_color, 'N/A')
+        else:
+            dot_r, dot_g, dot_b = self.predictions_color.red, self.predictions_color.green, self.predictions_color.blue
+            dot_y = y_pos + self.circle_offset_y
+            clip_top = y_pos - 9
+            clip_bottom = y_pos
+
+            for idx in range(3):
+                slot_x = self.prediction_slot_xs[idx]
+                roll = rolls[idx]
+                if roll is not None:
+                    offset = roll['offset']
+                    old_text = roll['old'] or ''
+                    new_text = roll['new'] or ''
+                    width_chars = max(2, len(old_text), len(new_text))
+                    old_padded = old_text.rjust(width_chars)
+                    new_padded = new_text.rjust(width_chars)
+                    for pos in range(width_chars):
+                        old_ch = old_padded[pos]
+                        new_ch = new_padded[pos]
+                        char_x = slot_x + pos * self.font_width
+                        if old_ch == new_ch:
+                            if new_ch != ' ':
+                                graphics.DrawText(self.canvas, self.font, char_x, y_pos, self.predictions_color, new_ch)
+                        else:
+                            if old_ch != ' ':
+                                self.draw_clipped_digits(old_ch, char_x, y_pos - offset, clip_top, clip_bottom, self.predictions_color)
+                            if new_ch != ' ':
+                                self.draw_clipped_digits(new_ch, char_x, y_pos + self.roll_height - offset, clip_top, clip_bottom, self.predictions_color)
+
+                    roll['counter'] = (roll['counter'] + 1) % self.roll_slowdown
+                    if roll['counter'] == 0:
+                        roll['offset'] += 1
+                        if roll['offset'] >= self.roll_height:
+                            rolls[idx] = None
+                elif new_slots[idx] is not None:
+                    text = new_slots[idx]
+                    x = slot_x + max(0, (2 - len(text)) * self.font_width)
+                    graphics.DrawText(self.canvas, self.font, x, y_pos, self.predictions_color, text)
+
+                if idx > 0 and (new_slots[idx] is not None or rolls[idx] is not None):
+                    self.canvas.SetPixel(self.prediction_dot_xs[idx - 1], dot_y, dot_r, dot_g, dot_b)
         # circle
         graphics.DrawCircle(self.canvas, self.line_letter_x + self.circle_offset_x, y_pos + self.circle_offset_y,
                             self.circle_radius, line_color)
@@ -350,13 +469,9 @@ class TransitDisplayDriver:
             return offset - 1                       # scroll to the left by 1 pixel
 
     @staticmethod
-    def expected_times_to_display_str(expected_times: List[float]) -> str:
-        if len(expected_times) == 0:
-            return 'N/A'
+    def expected_times_to_mins(expected_times: List[float]) -> List[int]:
         now = time()
-        three_expected_times = expected_times[:3]
-        # three_expected_times = [now + 60, now + 120, now + 600]
-        return ','.join([str(max(0, floor((expected_time - now) / 60))) for expected_time in three_expected_times])
+        return [max(0, floor((expected_time - now) / 60)) for expected_time in expected_times[:3]]
 
     def query_call_loop_thread(self, query_call: Callable, interval: int):
         while True:
